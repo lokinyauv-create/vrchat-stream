@@ -233,7 +233,7 @@ def start_output():
         f" caps=video/x-raw,format=NV12,width={W},height={H},framerate={FPS}/1,pixel-aspect-ratio=1/1"
         f" ! queue ! videoconvert ! {enc}"
         f" ! h264parse config-interval=-1 ! queue ! mux."
-        f" pulsesrc device=@DEFAULT_MONITOR@ do-timestamp=true"
+        f" pulsesrc device={'@DEFAULT_MONITOR@' if TEST else 'vrchat_stream.monitor'} do-timestamp=true"
         f" ! queue ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2"
         f" ! avenc_aac bitrate={AKBPS * 1000} ! aacparse ! queue ! mux."
         f" mpegtsmux name=mux ! fdsink fd={write_fd} sync=false")

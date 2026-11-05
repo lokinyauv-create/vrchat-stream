@@ -15,7 +15,7 @@
 # Settings come as env vars from the window (screen_capture.py reads the same)
 export W=${W:-1920} H=${H:-1080} FPS=${FPS:-30} KBPS=${KBPS:-4500} \
     AKBPS=${AKBPS:-160} SEG=${SEG:-1} LIST=${LIST:-4} CURSOR=${CURSOR:-0} \
-    ENCODER=${ENCODER:-auto} BROWSER=${BROWSER:-auto}
+    ENCODER=${ENCODER:-auto} BROWSER=${BROWSER:-auto} AUDIO=${AUDIO:-}
 DISP=:77
 PORT=8790
 SINK=vrchat_stream
@@ -51,7 +51,7 @@ say() { echo "$@"; }
 # Dependencies
 MISSING=
 need() { command -v "$1" >/dev/null || MISSING="$MISSING $1"; }
-need ffmpeg; need cloudflared; need pactl; need python3; need curl
+need ffmpeg; need cloudflared; need pactl; need pw-dump; need pw-link; need python3; need curl
 if [ "$MODE" = screen ]; then
     python3 -c 'import dbus, gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst' \
         2>/dev/null || MISSING="$MISSING python3-dbus/gstreamer-python"
@@ -95,8 +95,9 @@ export ENCODER=$ENC
 
 cleanup() {
     trap - EXIT INT TERM HUP
-    say "STATUS: stopping"
-    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID 2>/dev/null
+    trap '' PIPE   # the window may be gone already: writing to it must not stop the cleanup
+    say "STATUS: stopping" 2>/dev/null
+    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID 2>/dev/null
     pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
     kill $XW_PID 2>/dev/null
     [ -n "$MOD" ] && pactl unload-module "$MOD" 2>/dev/null
@@ -124,6 +125,7 @@ pkill -f "x11grab.*$DISP" 2>/dev/null
 pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
 pkill -f "Xwayland $DISP" 2>/dev/null
 pkill -f "screen_capture.py $RUN" 2>/dev/null
+pkill -f "audio_router.py $SINK" 2>/dev/null
 for m in $(pactl list short modules | awk -v s="sink_name=$SINK" '$0 ~ s {print $1}'); do pactl unload-module "$m"; done
 sleep 1
 rm -rf "$RUN"; mkdir -p "$RUN/hls"
@@ -140,14 +142,24 @@ INHIBIT_PID=$!
 python3 "$DIR/hls_server.py" "$RUN/hls" $PORT &
 HTTP_PID=$!
 
+# All stream sound goes through our own sink: the browser plays straight
+# into it, chosen apps get extra links to it (they still play on speakers)
+MOD=$(pactl load-module module-null-sink sink_name=$SINK \
+    sink_properties=device.description="VRChat-Stream")
+if [ -z "$AUDIO" ]; then
+    # Nothing chosen in the window: screen mode = all sound, browser = only it
+    [ "$MODE" = screen ] && AUDIO='{"all": true, "apps": []}' || AUDIO='{"all": false, "apps": []}'
+fi
+printf '%s\n' "$AUDIO" >"$RUN/audio.json"
+python3 "$DIR/audio_router.py" $SINK "$RUN/audio.json" 2>"$RUN/audio.log" &
+ROUTER_PID=$!
+
 if [ "$MODE" = screen ]; then
     # Its STATUS:/ERROR: lines go straight to the window
     python3 "$DIR/screen_capture.py" "$RUN/hls" 2>"$RUN/capture.log" &
     FF_PID=$!
 else
     say "STATUS: opening_browser"
-    MOD=$(pactl load-module module-null-sink sink_name=$SINK \
-        sink_properties=device.description="VRChat-Stream")
     Xwayland $DISP -geometry ${W}x${H} -decorate -noreset >"$RUN/xwayland.log" 2>&1 &
     XW_PID=$!
     for _ in $(seq 50); do [ -S /tmp/.X11-unix/X${DISP#:} ] && break; sleep 0.1; done
@@ -208,4 +220,8 @@ while true; do
     fi
     read -r -t 5 line; rc=$?
     [ $rc -eq 0 ] || [ $rc -gt 128 ] || exit 0   # EOF → the window is gone
+    # "AUDIO {json}" = the window changed which sound goes into the stream
+    if [ $rc -eq 0 ] && [ "${line%% *}" = AUDIO ]; then
+        printf '%s\n' "${line#AUDIO }" >"$RUN/audio.json.tmp" && mv "$RUN/audio.json.tmp" "$RUN/audio.json"
+    fi
 done
