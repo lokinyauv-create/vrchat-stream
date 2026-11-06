@@ -15,7 +15,7 @@
 # Settings come as env vars from the window (screen_capture.py reads the same)
 export W=${W:-1920} H=${H:-1080} FPS=${FPS:-30} KBPS=${KBPS:-4500} \
     AKBPS=${AKBPS:-160} SEG=${SEG:-1} LIST=${LIST:-4} CURSOR=${CURSOR:-0} \
-    ENCODER=${ENCODER:-auto} BROWSER=${BROWSER:-auto} AUDIO=${AUDIO:-}
+    ENCODER=${ENCODER:-auto} BROWSER=${BROWSER:-auto} AUDIO=${AUDIO:-} TOPAZ_KEY=${TOPAZ_KEY:-}
 DISP=:77
 PORT=8790
 SINK=vrchat_stream
@@ -97,7 +97,8 @@ cleanup() {
     trap - EXIT INT TERM HUP
     trap '' PIPE   # the window may be gone already: writing to it must not stop the cleanup
     say "STATUS: stopping" 2>/dev/null
-    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID 2>/dev/null
+    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID $TOPAZ_PID 2>/dev/null
+    pkill -f "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>/dev/null
     pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
     kill $XW_PID 2>/dev/null
     [ -n "$MOD" ] && pactl unload-module "$MOD" 2>/dev/null
@@ -180,6 +181,29 @@ else
         -hls_segment_filename "$RUN/hls/seg%05d.ts" "$RUN/hls/index.m3u8" \
         2>"$RUN/capture.log" &
     FF_PID=$!
+fi
+
+# Topaz Chat: the same stream also goes to topaz.chat, a free service that
+# VRChat trusts — for viewers whose internet blocks trycloudflare.com or who
+# keep "Allow Untrusted URLs" off. Copies the finished HLS pieces, so it costs
+# no extra encoding; reconnects by itself if the connection drops.
+topaz_relay() {
+    for _ in $(seq 120); do [ -s "$RUN/hls/index.m3u8" ] && break; sleep 1; done
+    while true; do
+        start=$(date +%s)
+        ( sleep 8; echo "TOPAZ: ok" ) &
+        ok=$!
+        ffmpeg -hide_banner -loglevel error -nostdin -live_start_index -1 \
+            -i http://127.0.0.1:$PORT/index.m3u8 -c copy -bsf:a aac_adtstoasc \
+            -f flv "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>>"$RUN/topaz.log"
+        # Gone within 8 s = it never really connected
+        [ $(( $(date +%s) - start )) -lt 8 ] && { kill $ok 2>/dev/null; echo "TOPAZ: failed"; }
+        sleep 3
+    done
+}
+if [ -n "$TOPAZ_KEY" ]; then
+    topaz_relay &
+    TOPAZ_PID=$!
 fi
 
 say "STATUS: making_link"

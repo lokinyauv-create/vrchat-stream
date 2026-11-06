@@ -8,19 +8,22 @@ the link. Closing the window stops the stream."""
 import json
 import os
 import re
+import secrets
 import shlex
 import socket
+import string
 import subprocess
 import sys
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
-                               QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel,
+                               QFormLayout, QFrame, QGridLayout, QGroupBox,
+                               QHBoxLayout, QLabel,
                                QLineEdit, QPushButton, QScrollArea, QTabWidget,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_SCRIPT = os.path.join(HERE, "server", "stream.sh")
 REMOTE_SCRIPT = "~/.local/share/vrchat-stream/server/stream.sh"
@@ -53,6 +56,14 @@ TEXT = {
         "lat_stable": "Stable (~8–12 s, for bad internet)",
         "enc_auto": "Automatic (best available)", "enc_nvenc": "NVIDIA graphics card",
         "enc_vaapi": "AMD / Intel graphics (VA-API)", "enc_x264": "Processor (x264)",
+        "topaz": "Also through Topaz Chat",
+        "topaz_hint": "Topaz Chat is a free streaming service that VRChat trusts: its links work "
+                      "even with «Allow Untrusted URLs» off and where trycloudflare.com is "
+                      "blocked. Only AVPro players (ProTV, iwaSync…) can play them. The links "
+                      "stay the same every time.",
+        "topaz_title": "Topaz Chat — for those who can't see the main link (AVPro players only)",
+        "topaz_wait": "⏳ connecting…", "topaz_ok": "✅ works", "topaz_failed": "❌ can't connect",
+        "copy_pc": "📋 PC", "copy_quest": "📋 Quest",
         "browser": "Browser (🌐 mode):", "br_auto": "Default browser",
         "br_missing": " — not installed",
         "source": "Stream from:", "src_local": "This computer",
@@ -135,6 +146,14 @@ TEXT = {
         "lat_stable": "Стабільна (~8–12 с, для поганого інтернету)",
         "enc_auto": "Автоматично (найкраще з наявного)", "enc_nvenc": "Відеокарта NVIDIA",
         "enc_vaapi": "Відеокарта AMD / Intel (VA-API)", "enc_x264": "Процесор (x264)",
+        "topaz": "Також через Topaz Chat",
+        "topaz_hint": "Topaz Chat — безкоштовний сервіс трансляцій, якому VRChat довіряє: його "
+                      "посилання працюють навіть без «Allow Untrusted URLs» і там, де "
+                      "trycloudflare.com заблокований. Показують їх тільки плеєри AVPro (ProTV, "
+                      "iwaSync…). Посилання щоразу ті самі.",
+        "topaz_title": "Topaz Chat — для тих, у кого не працює головне посилання (тільки плеєри AVPro)",
+        "topaz_wait": "⏳ з'єднується…", "topaz_ok": "✅ працює", "topaz_failed": "❌ не вдається з'єднатися",
+        "copy_pc": "📋 ПК", "copy_quest": "📋 Quest",
         "browser": "Браузер (режим 🌐):", "br_auto": "Браузер за замовчуванням",
         "br_missing": " — не встановлено",
         "source": "Звідки транслювати:", "src_local": "Цей комп'ютер",
@@ -289,6 +308,27 @@ class Window(QWidget):
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
 
+        self.topaz_box = QWidget()
+        grid = QGridLayout(self.topaz_box)
+        grid.setContentsMargins(0, 4, 0, 4)
+        self.topaz_title = QLabel()
+        self.topaz_title.setWordWrap(True)
+        grid.addWidget(self.topaz_title, 0, 0, 1, 2)
+        self.topaz_links, self.topaz_copy = {}, {}
+        for row_n, kind in enumerate(("pc", "quest"), 1):
+            link = QLabel()
+            link.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            link.setFont(mono)
+            btn = QPushButton()
+            btn.clicked.connect(lambda _=False, k=kind: self.copy_text(
+                self.topaz_url(k), self.topaz_copy[k], "copy_" + k))
+            grid.addWidget(link, row_n, 0)
+            grid.addWidget(btn, row_n, 1)
+            self.topaz_links[kind], self.topaz_copy[kind] = link, btn
+        grid.setColumnStretch(0, 1)
+        self.topaz_box.hide()
+        self.topaz_state = "topaz_wait"
+
         self.viewers_label = QLabel("")
         self.viewers_label.setWordWrap(True)
         self.viewers_label.hide()
@@ -326,6 +366,7 @@ class Window(QWidget):
         lay.addLayout(choices)
         lay.addWidget(self.options)
         lay.addWidget(self.link)
+        lay.addWidget(self.topaz_box)
         lay.addWidget(self.viewers_label)
         lay.addWidget(self.hint)
         lay.addWidget(self.sound)
@@ -379,6 +420,9 @@ class Window(QWidget):
         self.test_btn.setText(self.t("test"))
         self.sound.setTitle(self.t("sound_box"))
         self.sound_all.setText(self.t("sound_all"))
+        self.topaz.setText(self.t("topaz"))
+        self.topaz_hint.setText(self.t("topaz_hint"))
+        self.show_topaz()
         self.show_viewers()
         self.show_apps()
         self.update_browser_items()
@@ -460,6 +504,12 @@ class Window(QWidget):
         self.browser.setCurrentIndex(max(i, 0))
         self.browser.currentIndexChanged.connect(self.save_options)
         row(form, "browser", self.browser)
+        self.topaz = QCheckBox()
+        self.topaz.setChecked(self.settings.value("topaz", False, type=bool))
+        self.topaz.toggled.connect(self.save_options)
+        form.addRow("", self.topaz)
+        self.topaz_hint = hint_label()
+        form.addRow(self.topaz_hint)
         form.addRow(self.pc_hint)
         self.tabs.addTab(pc, "")
         self.tabs.setCurrentIndex(int(self.settings.value("tab", 0)))
@@ -494,6 +544,8 @@ class Window(QWidget):
         self.settings.setValue("cursor", self.cursor.isChecked())
         if hasattr(self, "browser"):
             self.settings.setValue("browser", self.browser.currentData())
+        if hasattr(self, "topaz"):
+            self.settings.setValue("topaz", self.topaz.isChecked())
         for key, edit in (("host", self.host), ("mac", self.mac), ("remote_cmd", self.remote_cmd)):
             self.settings.setValue(key, edit.text().strip())
 
@@ -517,7 +569,17 @@ class Window(QWidget):
                 "CURSOR": str(int(self.cursor.isChecked())),
                 "ENCODER": self.combos["encoder"].currentData(),
                 "BROWSER": self.browser.currentData(),
-                "AUDIO": json.dumps(self.audio_choice())}
+                "AUDIO": json.dumps(self.audio_choice()),
+                "TOPAZ_KEY": self.topaz_key() if self.topaz.isChecked() else ""}
+
+    def topaz_key(self):
+        """Made once and kept, so the Topaz links never change."""
+        key = self.settings.value("topaz_key", "")
+        if not key:
+            key = "vrcs" + "".join(secrets.choice(string.ascii_lowercase + string.digits)
+                                   for _ in range(12))
+            self.settings.setValue("topaz_key", key)
+        return key
 
     def ssh_args(self, command):
         return ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=15",
@@ -685,6 +747,7 @@ class Window(QWidget):
         self.browser_btn.hide()
         self.screen_btn.hide()
         self.options.hide()
+        self.show_topaz()
         self.sound_all.setChecked(self.settings.value(f"audio_all_{mode}", mode == "screen", type=bool))
         self.sound.show()
         self.show_apps()
@@ -754,6 +817,9 @@ class Window(QWidget):
                 self.copy_btn.setEnabled(True)
                 self.copy()
                 self.show_viewers()
+            elif line.startswith("TOPAZ: "):
+                self.topaz_state = "topaz_" + line[7:].strip()
+                self.show_topaz()
             elif line.startswith("VIEWERS: "):
                 try:
                     self.viewers = json.loads(line[9:])
@@ -773,13 +839,31 @@ class Window(QWidget):
                 self.set_status("e_" + key, extra, True)
 
     def copy(self):
+        self.copy_text(self.url, self.copy_btn, "copy")
+
+    def copy_text(self, text, button, label_key):
         # KWin ignores clipboard changes from an unfocused window; wl-copy works anyway
         try:
-            subprocess.run(["wl-copy", self.url], timeout=5, check=True)
+            subprocess.run(["wl-copy", text], timeout=5, check=True)
         except (OSError, subprocess.SubprocessError):
-            QGuiApplication.clipboard().setText(self.url)
-        self.copy_btn.setText(self.t("copied"))
-        QTimer.singleShot(2000, lambda: self.copy_btn.setText(self.t("copy")))
+            QGuiApplication.clipboard().setText(text)
+        button.setText(self.t("copied"))
+        QTimer.singleShot(2000, lambda: button.setText(self.t(label_key)))
+
+    def topaz_url(self, kind):
+        # PC VRChat wants RTSP over HTTP (rtspt), Quest plain RTSP
+        scheme = "rtspt" if kind == "pc" else "rtsp"
+        return f"{scheme}://topaz.chat/live/{self.topaz_key()}"
+
+    def show_topaz(self):
+        if not (self.mode and self.topaz.isChecked()):
+            self.topaz_box.hide()
+            return
+        self.topaz_title.setText(f"<b>{self.t('topaz_title')}</b> {self.t(self.topaz_state)}")
+        for kind in ("pc", "quest"):
+            self.topaz_links[kind].setText(self.topaz_url(kind))
+            self.topaz_copy[kind].setText(self.t("copy_" + kind))
+        self.topaz_box.show()
 
     def finished(self, code, _status):
         if self.remote() and code == 255 and not self.url:  # ssh itself failed

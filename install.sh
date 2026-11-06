@@ -12,8 +12,11 @@ command -v python3 >/dev/null || { echo "python3 is required / потрібен 
 
 say "Copying files / Копіюю файли → $APP"
 mkdir -p "$APP/server" "$BIN" "$HOME/.local/share/applications"
-cp "$SRC/vrchat_stream.py" "$SRC/LICENSE" "$SRC/NOTICE" "$SRC/uninstall.sh" "$APP/"
-cp "$SRC"/server/*.sh "$SRC"/server/*.py "$APP/server/"
+# Copy next to the old file and swap it in: a stream that is running right
+# now keeps its old copy instead of reading a half-written script
+put() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }
+for f in vrchat_stream.py LICENSE NOTICE uninstall.sh; do put "$SRC/$f" "$APP/$f"; done
+for f in "$SRC"/server/*.sh "$SRC"/server/*.py; do put "$f" "$APP/server/$(basename "$f")"; done
 chmod +x "$APP/vrchat_stream.py" "$APP/server/stream.sh"
 
 cat > "$BIN/vrchat-stream" <<EOF
