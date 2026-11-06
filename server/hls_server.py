@@ -27,7 +27,9 @@ def device(agent):
     a = agent.lower()
     if "android" in a or "exoplayer" in a or "stagefright" in a or "quest" in a:
         return "quest"
-    if "windows" in a or "nsplayer" in a or "avpro" in a or "unity" in a:
+    if a.startswith("mozilla/"):   # VRChat's link resolver, the same on PC and Quest
+        return "other"
+    if "windows" in a or "nsplayer" in a or "avpro" in a or "unity" in a or "lavf" in a:
         return "pc"
     return "other"
 
@@ -56,30 +58,48 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         with lock:
             v = viewers.get(addr)
-            if v is None:
-                v = viewers[addr] = {"n": len(viewers) + 1, "devices": set(),
-                                     "ok": 0, "errors": 0, "last": 0}
+            if v is None or time.time() - v["last"] >= ACTIVE:
+                if v is None:
+                    v = viewers[addr] = {"n": len(viewers) + 1, "devices": set(),
+                                         "ok": 0, "errors": 0, "last": 0, "error_said": 0}
+                event("viewer_new", v["n"], device(agent))
             # People at one home share an address: list each kind of device.
             # VRChat's link resolver looks like a browser, the player says more.
             d = device(agent)
-            if d != "other":
+            if d != "other" and d not in v["devices"]:
                 v["devices"].add(d)
+                event("viewer_device", v["n"], d)
             if str(code).startswith("2"):
                 v["ok"] += 1
             else:
                 v["errors"] += 1
+                if time.time() - v["error_said"] > 15:   # not a line per piece
+                    v["error_said"] = time.time()
+                    event("viewer_error", v["n"], code, self.path.lstrip("/"))
             v["last"] = time.time()
 
     def log_message(self, *args):
         pass
 
 
+def event(*parts):
+    """One line for the window's journal."""
+    print("EVENT: " + " ".join(str(p) for p in parts), flush=True)
+
+
 def report():
     last = None
+    gone = set()
     while True:
         time.sleep(3)
         now = time.time()
         with lock:
+            for v in viewers.values():
+                if now - v["last"] >= ACTIVE and v["n"] not in gone:
+                    gone.add(v["n"])
+                    event("viewer_gone", v["n"])
+                elif now - v["last"] < ACTIVE:
+                    gone.discard(v["n"])
             active = [{"n": v["n"], "devices": sorted(v["devices"]) or ["other"],
                        "ok": v["ok"], "errors": v["errors"]}
                       for v in viewers.values() if now - v["last"] < ACTIVE]

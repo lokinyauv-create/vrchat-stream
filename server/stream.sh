@@ -187,17 +187,32 @@ fi
 # VRChat trusts — for viewers whose internet blocks trycloudflare.com or who
 # keep "Allow Untrusted URLs" off. Copies the finished HLS pieces, so it costs
 # no extra encoding; reconnects by itself if the connection drops.
+topaz_video_args() {
+    if [ "$ENC" = vaapi ]; then
+        echo "-vaapi_device /dev/dri/renderD128 -vf scale=-2:min(720\\,ih),format=nv12,hwupload -c:v h264_vaapi"
+    else
+        echo "-vf scale=-2:min(720\\,ih) $(ff_encoder_args $ENC)"
+    fi
+}
 topaz_relay() {
     for _ in $(seq 120); do [ -s "$RUN/hls/index.m3u8" ] && break; sleep 1; done
     while true; do
         start=$(date +%s)
         ( sleep 8; echo "TOPAZ: ok" ) &
         ok=$!
+        # Topaz drops streams above ~2.5 Mbit/s: send it a lighter 720p copy
+        # shellcheck disable=SC2046
         ffmpeg -hide_banner -loglevel error -nostdin -live_start_index -1 \
-            -i http://127.0.0.1:$PORT/index.m3u8 -c copy -bsf:a aac_adtstoasc \
+            -i http://127.0.0.1:$PORT/index.m3u8 \
+            $(topaz_video_args) -b:v 1800k -maxrate 1800k -bufsize 3600k -g $FPS -bf 0 \
+            -c:a aac -b:a 128k -ar 48000 -ac 2 \
             -f flv "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>>"$RUN/topaz.log"
         # Gone within 8 s = it never really connected
-        [ $(( $(date +%s) - start )) -lt 8 ] && { kill $ok 2>/dev/null; echo "TOPAZ: failed"; }
+        if [ $(( $(date +%s) - start )) -lt 8 ]; then
+            kill $ok 2>/dev/null; echo "TOPAZ: failed"
+        else
+            echo "TOPAZ: dropped"
+        fi
         sleep 3
     done
 }
