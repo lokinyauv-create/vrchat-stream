@@ -101,6 +101,8 @@ cleanup() {
     pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
     kill $XW_PID 2>/dev/null
     [ -n "$MOD" ] && pactl unload-module "$MOD" 2>/dev/null
+    # Who watched and what they got — for "why can't my friend see it?"
+    cp "$RUN/viewers.log" ~/.local/share/vrchat-stream/last-viewers.log 2>/dev/null
     rm -rf "$RUN"
     [ "$(cat "$PIDFILE" 2>/dev/null)" = $$ ] && rm -f "$PIDFILE"
     exit 0
@@ -139,7 +141,7 @@ else
 fi
 INHIBIT_PID=$!
 
-python3 "$DIR/hls_server.py" "$RUN/hls" $PORT &
+python3 "$DIR/hls_server.py" "$RUN/hls" $PORT "$RUN/viewers.log" &
 HTTP_PID=$!
 
 # All stream sound goes through our own sink: the browser plays straight
@@ -174,7 +176,7 @@ else
         -b:v ${KBPS}k -maxrate ${KBPS}k -bufsize $((KBPS * 2))k -g $FPS -bf 0 \
         -c:a aac -b:a ${AKBPS}k -ar 48000 -ac 2 \
         -f hls -hls_time $SEG -hls_list_size $LIST \
-        -hls_flags delete_segments+omit_endlist+independent_segments \
+        -hls_flags delete_segments+omit_endlist+independent_segments -hls_delete_threshold 8 \
         -hls_segment_filename "$RUN/hls/seg%05d.ts" "$RUN/hls/index.m3u8" \
         2>"$RUN/capture.log" &
     FF_PID=$!

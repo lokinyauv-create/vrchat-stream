@@ -79,6 +79,12 @@ TEXT = {
                         "2. Pick a screen, a window or a region and press «Share».\n"
                         "3. Paste the link into the VRChat video player (it is already copied).\n"
                         "Which sound goes in — choose below. Closing this window stops the stream.",
+        "viewers": "👀 Watching: {n}", "viewers_none": "👀 Nobody is watching yet",
+        "dev_pc": "PC", "dev_quest": "Quest", "dev_other": "unknown device",
+        "viewer": "Viewer {n}", "viewer_errors": "{e} errors",
+        "viewers_hint": "If someone in VRChat doesn't see the video but is not in this list, "
+                        "their player never asked for it (VRChat's «Allow Untrusted URLs» is off, "
+                        "or the world's player isn't synced for them).",
         "sound_box": "🔊 Sound in the stream (can be changed any time)",
         "sound_all": "All sound of the computer",
         "sound_apps": "Or only these apps:",
@@ -155,6 +161,12 @@ TEXT = {
                         "2. Вибери екран, окреме вікно або область і натисни «Поділитися».\n"
                         "3. Встав посилання у плеєр у VRChat (воно вже скопійоване).\n"
                         "Який звук іде — вибери нижче. Закриєш це вікно — трансляція зупиниться.",
+        "viewers": "👀 Дивляться: {n}", "viewers_none": "👀 Поки ніхто не дивиться",
+        "dev_pc": "ПК", "dev_quest": "Quest", "dev_other": "невідомий пристрій",
+        "viewer": "Глядач {n}", "viewer_errors": "помилок: {e}",
+        "viewers_hint": "Якщо хтось у VRChat не бачить відео, а в цьому списку його немає — "
+                        "його плеєр навіть не запитав відео (вимкнено «Allow Untrusted URLs» "
+                        "або плеєр світу в нього не синхронізувався).",
         "sound_box": "🔊 Звук у трансляції (можна міняти будь-коли)",
         "sound_all": "Весь звук комп'ютера",
         "sound_apps": "Або тільки ці програми:",
@@ -277,6 +289,11 @@ class Window(QWidget):
         self.hint = QLabel("")
         self.hint.setWordWrap(True)
 
+        self.viewers_label = QLabel("")
+        self.viewers_label.setWordWrap(True)
+        self.viewers_label.hide()
+        self.viewers = []
+
         self.sound = self.make_sound_box()
 
         self.browser_btn = QPushButton()
@@ -309,6 +326,7 @@ class Window(QWidget):
         lay.addLayout(choices)
         lay.addWidget(self.options)
         lay.addWidget(self.link)
+        lay.addWidget(self.viewers_label)
         lay.addWidget(self.hint)
         lay.addWidget(self.sound)
         lay.addStretch()
@@ -361,6 +379,7 @@ class Window(QWidget):
         self.test_btn.setText(self.t("test"))
         self.sound.setTitle(self.t("sound_box"))
         self.sound_all.setText(self.t("sound_all"))
+        self.show_viewers()
         self.show_apps()
         self.update_browser_items()
         self.show_status()
@@ -564,6 +583,26 @@ class Window(QWidget):
             self.browser.setItemText(i, text)
             model.item(i).setEnabled(available)
 
+    def show_viewers(self):
+        if not self.url:
+            self.viewers_label.hide()
+            return
+        if not self.viewers:
+            text = self.t("viewers_none")
+        else:
+            text = self.t("viewers").format(n=len(self.viewers))
+            parts = []
+            for v in self.viewers:
+                devices = " + ".join(self.t("dev_" + d) for d in v["devices"])
+                part = f"{self.t('viewer').format(n=v['n'])} — {devices}"
+                if v["errors"]:
+                    part += f" (⚠ {self.t('viewer_errors').format(e=v['errors'])})"
+                parts.append(part)
+            text += "<br>" + "<br>".join(parts)
+        text += f"<br><small style='color:gray'>{self.t('viewers_hint')}</small>"
+        self.viewers_label.setText(text)
+        self.viewers_label.show()
+
     # ------------------------------------------------------------ sound
     def make_sound_box(self):
         box = QGroupBox()
@@ -597,6 +636,8 @@ class Window(QWidget):
         while self.app_list.count():
             w = self.app_list.takeAt(0).widget()
             if w:
+                w.hide()
+                w.setParent(None)
                 w.deleteLater()
         self.app_boxes = []
         everything = self.sound_all.isChecked()
@@ -712,6 +753,13 @@ class Window(QWidget):
                 self.link.setText(self.url)
                 self.copy_btn.setEnabled(True)
                 self.copy()
+                self.show_viewers()
+            elif line.startswith("VIEWERS: "):
+                try:
+                    self.viewers = json.loads(line[9:])
+                except ValueError:
+                    continue
+                self.show_viewers()
             elif line.startswith("APPS: "):
                 try:
                     self.apps = json.loads(line[6:])

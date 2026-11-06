@@ -225,6 +225,8 @@ def start_output():
          "-f", "mpegts", "-i", f"pipe:{read_fd}", "-c", "copy",
          "-f", "hls", "-hls_time", str(SEG), "-hls_list_size", str(LIST),
          "-hls_flags", "delete_segments+omit_endlist+independent_segments",
+         # Keep old pieces a while: a slow viewer still gets them instead of an error
+         "-hls_delete_threshold", "8",
          "-hls_segment_filename", f"{out_dir}/seg%05d.ts", f"{out_dir}/index.m3u8"],
         pass_fds=(read_fd,))
     os.close(read_fd)
