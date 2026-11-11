@@ -15,6 +15,7 @@ import socket
 import string
 import subprocess
 import sys
+from urllib.parse import urlparse
 import time
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
@@ -26,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
                                QTabWidget,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_SCRIPT = os.path.join(HERE, "server", "stream.sh")
 REMOTE_SCRIPT = "~/.local/share/vrchat-stream/server/stream.sh"
@@ -1051,8 +1052,13 @@ class Window(QWidget):
             elif kind == "play":
                 self.note("j_play", value)
                 # Every player in the world now loads the link: check in 25 s
-                # whether as many viewers came as there are players
-                self.check_after = time.time() + 25
+                # whether as many viewers came as there are players. Only for
+                # OUR link: a YouTube video says nothing about our viewers.
+                ours = urlparse(self.url).netloc if self.url else ""
+                if ours and ours in value:
+                    self.check_after = time.time() + 25
+                else:
+                    self.check_after = None
             elif kind == "error":
                 self.note("j_player_error", value)
         if self.check_after and time.time() > self.check_after:
