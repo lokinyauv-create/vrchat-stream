@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
                                QTabWidget,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_SCRIPT = os.path.join(HERE, "server", "stream.sh")
 REMOTE_SCRIPT = "~/.local/share/vrchat-stream/server/stream.sh"
@@ -897,8 +897,23 @@ class Window(QWidget):
 
     def open_remote(self):
         cmd = self.remote_cmd.text().strip()
-        if cmd:
-            subprocess.Popen(shlex.split(os.path.expanduser(cmd)), start_new_session=True)
+        if not cmd:
+            return
+        argv = shlex.split(os.path.expanduser(cmd))
+        if self.remote_running(argv[0]):
+            return   # already open: don't start a second one
+        subprocess.Popen(argv, start_new_session=True)
+
+    @staticmethod
+    def remote_running(program):
+        """Is the remote desktop command (a program name or a script path) already running?"""
+        me = os.getpid()
+        if os.sep in program:   # a script: look for its path in other processes' command lines
+            found = subprocess.run(["pgrep", "-f", "--", re.escape(program)],
+                                   capture_output=True, text=True).stdout.split()
+            return any(int(p) != me for p in found)
+        return subprocess.run(["pgrep", "-x", "--", os.path.basename(program)],
+                              capture_output=True).returncode == 0
 
     def set_status(self, key, extra="", error=False):
         self.status_key = (key, extra, error)
