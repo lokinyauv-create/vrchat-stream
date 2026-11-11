@@ -97,13 +97,14 @@ cleanup() {
     trap - EXIT INT TERM HUP
     trap '' PIPE   # the window may be gone already: writing to it must not stop the cleanup
     say "STATUS: stopping" 2>/dev/null
-    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID $TOPAZ_PID 2>/dev/null
+    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID $TOPAZ_PID $MON_PID 2>/dev/null
     pkill -f "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>/dev/null
     pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
     kill $XW_PID 2>/dev/null
     [ -n "$MOD" ] && pactl unload-module "$MOD" 2>/dev/null
     # Who watched and what they got — for "why can't my friend see it?"
     cp "$RUN/viewers.log" ~/.local/share/vrchat-stream/last-viewers.log 2>/dev/null
+    cp "$RUN/detail.log" ~/.local/share/vrchat-stream/last-detail.log 2>/dev/null
     rm -rf "$RUN"
     [ "$(cat "$PIDFILE" 2>/dev/null)" = $$ ] && rm -f "$PIDFILE"
     exit 0
@@ -124,6 +125,7 @@ echo $$ >"$PIDFILE"
 # Leftovers of a run that wasn't cleaned up (e.g. lost connection)
 pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:$PORT" 2>/dev/null
 pkill -f "hls_server.py $RUN" 2>/dev/null
+pkill -f "monitor.py $RUN" 2>/dev/null
 pkill -f "x11grab.*$DISP" 2>/dev/null
 pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
 pkill -f "Xwayland $DISP" 2>/dev/null
@@ -144,6 +146,9 @@ INHIBIT_PID=$!
 
 python3 "$DIR/hls_server.py" "$RUN/hls" $PORT "$RUN/viewers.log" &
 HTTP_PID=$!
+# Technical details for the window's «Details» tab (pings, tunnel, Topaz, pieces)
+python3 "$DIR/monitor.py" "$RUN" "$SEG" "$TOPAZ_KEY" &
+MON_PID=$!
 
 # All stream sound goes through our own sink: the browser plays straight
 # into it, chosen apps get extra links to it (they still play on speakers)
@@ -200,18 +205,25 @@ topaz_relay() {
         start=$(date +%s)
         ( sleep 8; echo "TOPAZ: ok" ) &
         ok=$!
+        : >"$RUN/topaz.progress"
         # Topaz drops streams above ~2.5 Mbit/s: send it a lighter 720p copy
         # shellcheck disable=SC2046
-        ffmpeg -hide_banner -loglevel error -nostdin -live_start_index -1 \
+        ffmpeg -hide_banner -loglevel warning -nostdin -stats_period 5 \
+            -progress "$RUN/topaz.progress" -live_start_index -1 \
             -i http://127.0.0.1:$PORT/index.m3u8 \
             $(topaz_video_args) -b:v 1800k -maxrate 1800k -bufsize 3600k -g $FPS -bf 0 \
             -c:a aac -b:a 128k -ar 48000 -ac 2 \
             -f flv "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>>"$RUN/topaz.log"
+        code=$?
+        lasted=$(( $(date +%s) - start ))
+        reason=$(tail -n 3 "$RUN/topaz.log" | tr '\n' ' ' | cut -c1-300)
         # Gone within 8 s = it never really connected
-        if [ $(( $(date +%s) - start )) -lt 8 ]; then
+        if [ $lasted -lt 8 ]; then
             kill $ok 2>/dev/null; echo "TOPAZ: failed"
+            echo "LOG: ⚠ Topaz relay could not connect (ffmpeg exit $code after ${lasted} s): ${reason:-no message}"
         else
             echo "TOPAZ: dropped"
+            echo "LOG: ⚠ Topaz relay was cut off after $((lasted / 60)) min $((lasted % 60)) s (ffmpeg exit $code): ${reason:-no message}"
         fi
         sleep 3
     done

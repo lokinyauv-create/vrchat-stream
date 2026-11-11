@@ -8,15 +8,19 @@ the link. Closing the window stops the stream."""
 import glob
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
 import socket
+import ssl
 import string
 import subprocess
 import sys
-from urllib.parse import urlparse
+import threading
 import time
+import urllib.request
+from urllib.parse import urlparse
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
 from PySide6.QtGui import QFont, QGuiApplication, QIcon
@@ -27,11 +31,12 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBo
                                QTabWidget,
                                QVBoxLayout, QWidget)
 
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL_SCRIPT = os.path.join(HERE, "server", "stream.sh")
 REMOTE_SCRIPT = "~/.local/share/vrchat-stream/server/stream.sh"
 JOURNAL = os.path.expanduser("~/.local/share/vrchat-stream/journal.log")
+DETAILS = os.path.expanduser("~/.local/share/vrchat-stream/detail.log")
 
 # ---------------------------------------------------------------- translations
 LANGS = [("en", "English"), ("uk", "Українська")]
@@ -102,7 +107,7 @@ TEXT = {
                         "their player never asked for it (VRChat's «Allow Untrusted URLs» is off, "
                         "or the world's player isn't synced for them).",
         "topaz_dropped": "⚠ connection dropped, reconnecting…",
-        "tab_sound": "🔊 Sound", "tab_journal": "📜 Journal",
+        "tab_sound": "🔊 Sound", "tab_journal": "📜 Journal", "tab_details": "🔬 Details",
         "j_viewer_new": "👀 Viewer {0} connected{1}",
         "j_viewer_device": "Viewer {0} is on {1}",
         "j_viewer_error": "⚠ Viewer {0} got an error {1} ({2})",
@@ -209,7 +214,7 @@ TEXT = {
                         "його плеєр навіть не запитав відео (вимкнено «Allow Untrusted URLs» "
                         "або плеєр світу в нього не синхронізувався).",
         "topaz_dropped": "⚠ з'єднання обірвалося, перепідключаюся…",
-        "tab_sound": "🔊 Звук", "tab_journal": "📜 Журнал",
+        "tab_sound": "🔊 Звук", "tab_journal": "📜 Журнал", "tab_details": "🔬 Деталі",
         "j_viewer_new": "👀 Глядач {0} підключився{1}",
         "j_viewer_device": "Глядач {0} дивиться з {1}",
         "j_viewer_error": "⚠ Глядач {0} отримав помилку {1} ({2})",
@@ -306,6 +311,64 @@ def wake_on_lan(mac):
             pass
 
 
+def shorten_urls(text, keep=""):
+    """YouTube-style links carry long tokens: keep only the host (and our own
+    stream link whole), so the detailed log stays readable and safe to share."""
+    def short(m):
+        url = m[0]
+        host = urlparse(url).netloc
+        return url if (keep and host == keep) else f"{url.split('://')[0]}://{host}/…"
+    return re.sub(r"https?://[^\s'\"]+", short, text)
+
+
+def probe_connection(url, topaz):
+    """What this computer sees when it asks for the stream like a viewer: how
+    long DNS, connecting and downloading take. The same numbers a friend with
+    the problem would get, so the two can be compared."""
+    out = []
+    host = urlparse(url).netloc
+    try:
+        t = time.time()
+        socket.getaddrinfo(host, 443)
+        out.append(f"DNS {(time.time() - t) * 1000:.0f} ms")
+        t = time.time()
+        socket.create_connection((host, 443), timeout=6).close()
+        out.append(f"connect {(time.time() - t) * 1000:.0f} ms")
+        ctx = ssl.create_default_context()
+        agent = {"User-Agent": "curl/8"}   # the server does not count curl as a viewer
+        t = time.time()
+        with urllib.request.urlopen(urllib.request.Request(url, headers=agent), timeout=10,
+                                    context=ctx) as r:
+            playlist = r.read().decode(errors="replace")
+        out.append(f"playlist {(time.time() - t) * 1000:.0f} ms")
+        pieces = [x for x in playlist.split() if x.endswith(".ts")]
+        if pieces:
+            t = time.time()
+            with urllib.request.urlopen(urllib.request.Request(
+                    url.rsplit("/", 1)[0] + "/" + pieces[-1], headers=agent), timeout=10,
+                    context=ctx) as r:
+                size = len(r.read())
+            dt = max(time.time() - t, 0.001)
+            out.append(f"piece {size // 1024} KB in {dt:.2f} s = {size * 8 / dt / 1e6:.1f} Mbit/s")
+        else:
+            out.append("playlist has no pieces yet")
+    except Exception as e:   # any failure is exactly what the log is for
+        out.append(f"⚠ FAILED: {type(e).__name__}: {str(e)[:120]}")
+    line = "this computer → tunnel link: " + ", ".join(out)
+    if topaz:
+        try:
+            t = time.time()
+            socket.getaddrinfo("topaz.chat", 554)
+            dns = (time.time() - t) * 1000
+            t = time.time()
+            socket.create_connection(("topaz.chat", 554), timeout=6).close()
+            line += (f"; this computer → Topaz (RTSP port): DNS {dns:.0f} ms, "
+                     f"connect {(time.time() - t) * 1000:.0f} ms")
+        except OSError as e:
+            line += f"; ⚠ this computer → Topaz FAILED: {type(e).__name__}: {str(e)[:80]}"
+    return line
+
+
 class VRChatLog:
     """Follows VRChat's own log on this computer: who joins, what the world's
     video player opens and its errors."""
@@ -359,18 +422,27 @@ class VRChatLog:
         except OSError:
             return []
         for line in lines:
+            text = line.split(" - ", 1)[-1].strip()
             m = re.search(r"OnPlayer(Joined|Left) (.+?) \(usr_", line)
             if m:
                 events.append(("joined" if m[1] == "Joined" else "left", m[2]))
-            elif "[Behaviour] Joining wrld_" in line:
+                continue
+            if "[Behaviour] Joining wrld_" in line:
                 events.append(("world", ""))
-            elif "[Video Playback] Attempting to resolve URL" in line:
+                continue
+            if self.NOISE and any(n in line for n in self.NOISE):
+                continue
+            if "[Video Playback] Attempting to resolve URL" in line:
                 m = re.search(r"URL '([^']+)'", line)
                 events.append(("play", m[1] if m else ""))
-            elif ("[Video Playback] ERROR" in line or
-                  ("Error" in line and "[AVProVideo]" in line)) and \
-                    not any(n in line for n in self.NOISE):
-                events.append(("error", line.split(" - ", 1)[-1].strip()[:200]))
+            elif "[Video Playback] ERROR" in line or \
+                    ("Error" in line and "[AVProVideo]" in line):
+                events.append(("error", text[:200]))
+            # Everything the video player says goes into the detailed log
+            if "[Video Playback]" in line or "[AVProVideo]" in line or (
+                    re.search(r"rtsp|m3u8|\bhls\b|mediafoundation|video player", line, re.I)
+                    and re.search(r"\b(Error|Exception|Warning)\b", line)):
+                events.append(("video", shorten_urls(text)[:300]))
         return events
 
 
@@ -445,13 +517,20 @@ class Window(QWidget):
         self.journal = QPlainTextEdit()
         self.journal.setReadOnly(True)
         self.journal.setMaximumBlockCount(500)
+        self.details = QPlainTextEdit()
+        self.details.setReadOnly(True)
+        self.details.setMaximumBlockCount(2000)
+        self.details.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.live_tabs = QTabWidget()
         self.live_tabs.addTab(self.sound, "")
         self.live_tabs.addTab(self.journal, "")
+        self.live_tabs.addTab(self.details, "")
         self.live_tabs.hide()
         self.vrc = VRChatLog()
         self.players = set()
         self.check_after = None
+        self.probe_q = queue.Queue()
+        self.probing = False
 
         self.browser_btn = QPushButton()
         self.browser_btn.clicked.connect(lambda: self.choose("browser"))
@@ -538,6 +617,7 @@ class Window(QWidget):
         self.sound.setTitle(self.t("sound_box"))
         self.live_tabs.setTabText(0, self.t("tab_sound"))
         self.live_tabs.setTabText(1, self.t("tab_journal"))
+        self.live_tabs.setTabText(2, self.t("tab_details"))
         self.sound_all.setText(self.t("sound_all"))
         self.topaz.setText(self.t("topaz"))
         self.topaz_hint.setText(self.t("topaz_hint"))
@@ -871,6 +951,14 @@ class Window(QWidget):
         self.sound.show()
         self.live_tabs.show()
         self.note("j_start")
+        env = self.stream_env()
+        self.detail(f"=== stream {mode} started, VRChat Stream {VERSION}: "
+                    f"{env['W']}x{env['H']} {env['FPS']} fps, video {env['KBPS']} kbit/s, "
+                    f"audio {env['AKBPS']} kbit/s, pieces {env['SEG']} s × {env['LIST']}, "
+                    f"encoder {env['ENCODER']}, Topaz {'on' if env['TOPAZ_KEY'] else 'off'} ===")
+        if not self.probing:
+            self.probing = True
+            threading.Thread(target=self.probe_loop, daemon=True).start()
         if not self.vrc.find():
             self.note("j_no_vrchat")
         self.players = self.vrc.current_players()
@@ -963,6 +1051,9 @@ class Window(QWidget):
                 self.topaz_state = "topaz_" + line[7:].strip()
                 self.show_topaz()
                 self.note("j_" + self.topaz_state)
+                self.detail(f"server: Topaz relay state: {line[7:].strip()}")
+            elif line.startswith("LOG: "):
+                self.detail("server: " + line[5:])
             elif line.startswith("EVENT: "):
                 self.server_event(line[7:].split())
             elif line.startswith("VIEWERS: "):
@@ -1023,10 +1114,30 @@ class Window(QWidget):
         except OSError:
             pass
 
+    def detail(self, text):
+        """A technical line in the Details tab and in detail.log."""
+        stamp = time.strftime("%H:%M:%S")
+        self.details.appendPlainText(f"{stamp}  {text}")
+        try:
+            os.makedirs(os.path.dirname(DETAILS), exist_ok=True)
+            with open(DETAILS, "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d')} {stamp}  {text}\n")
+        except OSError:
+            pass
+
+    def probe_loop(self):
+        """Every 30 s (in a thread): how does the stream look from this computer?"""
+        while True:
+            time.sleep(30)
+            url = self.url
+            if url:
+                self.probe_q.put(probe_connection(url, self.topaz.isChecked()))
+
     def server_event(self, parts):
         if not parts:
             return
         kind, args = parts[0], parts[1:]
+        self.detail("viewer event: " + " ".join(parts))
         dev = lambda d: self.t("dev_" + d) if d in ("pc", "quest") else ""
         if kind == "viewer_new":
             d = dev(args[1]) if len(args) > 1 else ""
@@ -1039,7 +1150,15 @@ class Window(QWidget):
             self.note("j_viewer_gone", args[0])
 
     def poll_vrchat(self):
+        while not self.probe_q.empty():
+            self.detail(self.probe_q.get_nowait())
         for kind, value in self.vrc.read_new():
+            if kind == "video":
+                self.detail("VRChat: " + shorten_urls(value, urlparse(self.url).netloc if self.url else ""))
+            elif kind in ("joined", "left"):
+                self.detail(f"VRChat: player {value} {'joined' if kind == 'joined' else 'left'}")
+            elif kind == "world":
+                self.detail("VRChat: joining a new world")
             if kind == "world":
                 self.players.clear()
                 self.note("j_world")
