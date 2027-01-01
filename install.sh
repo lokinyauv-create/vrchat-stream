@@ -17,6 +17,8 @@ mkdir -p "$APP/server" "$BIN" "$HOME/.local/share/applications"
 put() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }
 for f in vrchat_stream.py LICENSE NOTICE uninstall.sh; do put "$SRC/$f" "$APP/$f"; done
 for f in "$SRC"/server/*.sh "$SRC"/server/*.py; do put "$f" "$APP/server/$(basename "$f")"; done
+mkdir -p "$APP/server/web"
+for f in "$SRC"/server/web/*; do put "$f" "$APP/server/web/$(basename "$f")"; done
 chmod +x "$APP/vrchat_stream.py" "$APP/server/stream.sh"
 
 cat > "$BIN/vrchat-stream" <<EOF
@@ -47,6 +49,7 @@ fi
 # What the streaming side needs
 missing=()
 for c in ffmpeg cloudflared pactl curl Xwayland; do command -v $c >/dev/null || missing+=("$c"); done
+for c in mpv yt-dlp; do command -v $c >/dev/null || missing+=("$c (optional: the friends' video queue / черга відео для друзів)"); done
 browser=no
 DISP=:77; SINK=x; . "$SRC/server/browsers.sh"
 [ -n "$(installed_browsers)" ] && browser=yes

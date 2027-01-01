@@ -7,15 +7,18 @@
 # (rootful Xwayland) and captures only it and its sound; optional 2nd argument
 # = start page. Mode "screen": screen_capture.py asks the desktop what to share
 # (screen, window or region) and captures it with all sound of this computer.
-# Either way makes HLS and publishes it through a Cloudflare quick tunnel.
+# Either way makes HLS and publishes it through a Cloudflare quick tunnel and,
+# as a spare, a Serveo tunnel.
 #
-# Talks to the window with lines "URL: …", "STATUS: <key>", "ERROR: <key> [details]"
+# Talks to the window with lines "URL: …", "LINK: <tunnel> <address or ->",
+# "STATUS: <key>", "ERROR: <key> [details]"
 # (the window translates the keys). Stops and cleans up when stdin closes.
 
 # Settings come as env vars from the window (screen_capture.py reads the same)
 export W=${W:-1920} H=${H:-1080} FPS=${FPS:-30} KBPS=${KBPS:-4500} \
-    AKBPS=${AKBPS:-160} SEG=${SEG:-1} LIST=${LIST:-4} CURSOR=${CURSOR:-0} \
-    ENCODER=${ENCODER:-auto} BROWSER=${BROWSER:-auto} AUDIO=${AUDIO:-} TOPAZ_KEY=${TOPAZ_KEY:-}
+    AKBPS=${AKBPS:-160} SEG=${SEG:-1} LIST=${LIST:-4} CURSOR=${CURSOR:-0} RC=${RC:-vbr} CONTENT=${CONTENT:-av} \
+    ENCODER=${ENCODER:-auto} BROWSER=${BROWSER:-auto} AUDIO=${AUDIO:-} TOPAZ_KEY=${TOPAZ_KEY:-} \
+    SERVEO_NAME=${SERVEO_NAME:-}
 DISP=:77
 PORT=8790
 SINK=vrchat_stream
@@ -47,6 +50,8 @@ fi
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
 
 say() { echo "$@"; }
+# Log text without the stream key in rtmp/rtsp links (ffmpeg's errors name the whole link)
+redact() { sed -E "s#(rt[ms]p[a-z]*://)([^/[:space:]'\"@]*@)?([^/[:space:]'\"]+)/[^[:space:]'\"]*#\1\3/…#g"; }
 
 # Dependencies
 MISSING=
@@ -97,9 +102,13 @@ cleanup() {
     trap - EXIT INT TERM HUP
     trap '' PIPE   # the window may be gone already: writing to it must not stop the cleanup
     say "STATUS: stopping" 2>/dev/null
-    kill $FF_PID $CF_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID $TOPAZ_PID $MON_PID 2>/dev/null
+    kill $FF_PID $CF_PID $SV_PID $HTTP_PID $INHIBIT_PID $ROUTER_PID $TOPAZ_PID $MON_PID 2>/dev/null
+    # The tunnel loops run in the background: stop their programs too
+    pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:$PORT" 2>/dev/null
+    pkill -f "80:127.0.0.1:$PORT serveo.net" 2>/dev/null
     pkill -f "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>/dev/null
     pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
+    pkill -f "input-ipc-server=$RUN/mpv.sock" 2>/dev/null
     kill $XW_PID 2>/dev/null
     [ -n "$MOD" ] && pactl unload-module "$MOD" 2>/dev/null
     # Who watched and what they got — for "why can't my friend see it?"
@@ -124,7 +133,10 @@ echo $$ >"$PIDFILE"
 
 # Leftovers of a run that wasn't cleaned up (e.g. lost connection)
 pkill -f "cloudflared tunnel --no-autoupdate --url http://127.0.0.1:$PORT" 2>/dev/null
+pkill -f "80:127.0.0.1:$PORT serveo.net" 2>/dev/null
 pkill -f "hls_server.py $RUN" 2>/dev/null
+pkill -f "encoder.py $RUN" 2>/dev/null
+pkill -f "input-ipc-server=$RUN/mpv.sock" 2>/dev/null
 pkill -f "monitor.py $RUN" 2>/dev/null
 pkill -f "x11grab.*$DISP" 2>/dev/null
 pkill -f -- "(--user-data-dir=|--profile )$PROFILES/" 2>/dev/null
@@ -134,6 +146,9 @@ pkill -f "audio_router.py $SINK" 2>/dev/null
 for m in $(pactl list short modules | awk -v s="sink_name=$SINK" '$0 ~ s {print $1}'); do pactl unload-module "$m"; done
 sleep 1
 rm -rf "$RUN"; mkdir -p "$RUN/hls"
+# Current settings: the encoders follow this file, the window and the
+# friends' page may change it while streaming
+python3 "$DIR/streamsettings.py" init "$RUN"
 
 # Keep the computer awake while streaming
 if command -v kde-inhibit >/dev/null; then
@@ -144,7 +159,9 @@ else
 fi
 INHIBIT_PID=$!
 
-python3 "$DIR/hls_server.py" "$RUN/hls" $PORT "$RUN/viewers.log" &
+# The browser's screen size (the video queue's player fills it)
+CAPTURE=$(python3 "$DIR/streamsettings.py" capture "$RUN")
+python3 "$DIR/hls_server.py" "$RUN/hls" $PORT "$RUN/viewers.log" "$RUN" $SINK "$MODE" $DISP "$CAPTURE" &
 HTTP_PID=$!
 # Technical details for the window's «Details» tab (pings, tunnel, Topaz, pieces)
 python3 "$DIR/monitor.py" "$RUN" "$SEG" "$TOPAZ_KEY" &
@@ -168,23 +185,16 @@ if [ "$MODE" = screen ]; then
     FF_PID=$!
 else
     say "STATUS: opening_browser"
-    Xwayland $DISP -geometry ${W}x${H} -decorate -noreset >"$RUN/xwayland.log" 2>&1 &
+    # The browser's screen stays this size; the stream may be smaller (scaled)
+    CW=${CAPTURE%x*} CH=${CAPTURE#*x}
+    Xwayland $DISP -geometry ${CW}x${CH} -decorate -noreset >"$RUN/xwayland.log" 2>&1 &
     XW_PID=$!
     for _ in $(seq 50); do [ -S /tmp/.X11-unix/X${DISP#:} ] && break; sleep 0.1; done
-    launch_browser >"$RUN/browser.log" 2>&1 &
+    W=$CW H=$CH launch_browser >"$RUN/browser.log" 2>&1 &
 
     say "STATUS: starting_capture"
-    # shellcheck disable=SC2046
-    ffmpeg -hide_banner -loglevel error -nostdin \
-        -f x11grab -draw_mouse $CURSOR -framerate $FPS -video_size ${W}x${H} -i $DISP \
-        -f pulse -i $SINK.monitor \
-        $(ff_encoder_args $ENC) \
-        -b:v ${KBPS}k -maxrate ${KBPS}k -bufsize $((KBPS * 2))k -g $FPS -bf 0 \
-        -c:a aac -b:a ${AKBPS}k -ar 48000 -ac 2 \
-        -f hls -hls_time $SEG -hls_list_size $LIST \
-        -hls_flags delete_segments+omit_endlist+independent_segments -hls_delete_threshold 8 \
-        -hls_segment_filename "$RUN/hls/seg%05d.ts" "$RUN/hls/index.m3u8" \
-        2>"$RUN/capture.log" &
+    # Its STATUS:/ERROR:/SETTINGS: lines go straight to the window
+    python3 "$DIR/encoder.py" "$RUN" $DISP "$CAPTURE" $SINK $ENC 2>>"$RUN/capture.log" &
     FF_PID=$!
 fi
 
@@ -216,7 +226,7 @@ topaz_relay() {
             -f flv "rtmp://topaz.chat/live/$TOPAZ_KEY" 2>>"$RUN/topaz.log"
         code=$?
         lasted=$(( $(date +%s) - start ))
-        reason=$(tail -n 3 "$RUN/topaz.log" | tr '\n' ' ' | cut -c1-300)
+        reason=$(tail -n 3 "$RUN/topaz.log" | redact | tr '\n' ' ' | cut -c1-300)
         # Gone within 8 s = it never really connected
         if [ $lasted -lt 8 ]; then
             kill $ok 2>/dev/null; echo "TOPAZ: failed"
@@ -233,28 +243,106 @@ if [ -n "$TOPAZ_KEY" ]; then
     TOPAZ_PID=$!
 fi
 
+# Two public links to the same server. Each tunnel writes its address into
+# $RUN/link.<name> and tells the window "LINK: <name> <address>" ("LINK: <name> -"
+# when it is gone), so the window can offer both when copying.
+#  cloudflare — the main one (trycloudflare.com quick tunnel)
+#  serveo     — a spare one for people she trusts: its address shows her home IP
+link_up() { printf '%s\n' "$2" >"$RUN/link.$1.tmp" && mv "$RUN/link.$1.tmp" "$RUN/link.$1"; echo "LINK: $1 $2"; }
+link_down() { rm -f "$RUN/link.$1"; echo "LINK: $1 -"; }
+link_wait() { echo "LINK: $1 wait"; }   # still trying
+
+cloudflare_tunnel() {
+    while true; do
+        link_wait cloudflare
+        cloudflared tunnel --no-autoupdate --url http://127.0.0.1:$PORT >"$RUN/cloudflared.log" 2>&1 &
+        cf=$!
+        url=
+        for _ in $(seq 60); do
+            url=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUN/cloudflared.log" | head -1)
+            [ -n "$url" ] && break
+            kill -0 $cf 2>/dev/null || break
+            sleep 1
+        done
+        if [ -z "$url" ]; then
+            echo "LOG: ⚠ Cloudflare gave no link: $(tail -2 "$RUN/cloudflared.log" | tr '\n' ' ' | cut -c1-300)"
+            kill $cf 2>/dev/null; link_down cloudflare; return
+        fi
+        # The tunnel hostname needs a few seconds before it resolves everywhere.
+        # Check through public DNS: asking too early makes resolvers cache "no such
+        # name" for minutes, and viewers would get nothing.
+        ok=
+        for _ in $(seq 30); do
+            curl -sf -m 8 --doh-url https://1.1.1.1/dns-query -o /dev/null "$url/" && { ok=1; break; }
+            kill -0 $cf 2>/dev/null || break
+            sleep 2
+        done
+        if [ -z "$ok" ]; then
+            echo "LOG: ⚠ Cloudflare link $url never started working (trycloudflare.com problem); using only the spare link"
+            kill $cf 2>/dev/null; link_down cloudflare; return
+        fi
+        sleep 3
+        link_up cloudflare "$url"
+        wait $cf
+        link_down cloudflare
+        echo "LOG: ⚠ Cloudflare tunnel stopped; making a new one"
+        sleep 5
+    done
+}
+
+serveo_tunnel() {
+    fails=0
+    while true; do
+        link_wait serveo
+        start=$(date +%s)
+        # A fixed name works with a Serveo account (this computer's SSH key added
+        # there); if it keeps failing, fall back to a random anonymous address
+        name=
+        [ -n "$SERVEO_NAME" ] && [ $fails -lt 3 ] && name="$SERVEO_NAME:"
+        ssh -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=20 -o ConnectTimeout=15 \
+            -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -T -n \
+            -R ${name}80:127.0.0.1:$PORT serveo.net >"$RUN/serveo.log" 2>&1 &
+        sv=$!
+        url=
+        for _ in $(seq 30); do
+            url=$(grep -o 'https://[a-z0-9.-]*\.serveousercontent\.com' "$RUN/serveo.log" | head -1)
+            [ -n "$url" ] && break
+            kill -0 $sv 2>/dev/null || break
+            sleep 1
+        done
+        if [ -n "$url" ]; then
+            link_up serveo "$url"
+            wait $sv
+            link_down serveo
+        else
+            kill $sv 2>/dev/null
+        fi
+        echo "LOG: ⚠ Serveo spare link stopped: $(tail -2 "$RUN/serveo.log" | sed 's/\x1b\[[0-9;]*m//g' | tr '\n' ' ' | cut -c1-300)"
+        # Up for less than a minute = Serveo is having trouble: wait longer
+        if [ $(( $(date +%s) - start )) -lt 60 ]; then fails=$((fails + 1)); else fails=0; fi
+        sleep $(( fails > 5 ? 120 : 5 + fails * 10 ))
+    done
+}
+
 say "STATUS: making_link"
-cloudflared tunnel --no-autoupdate --url http://127.0.0.1:$PORT >"$RUN/cloudflared.log" 2>&1 &
+cloudflare_tunnel &
 CF_PID=$!
+serveo_tunnel &
+SV_PID=$!
+# "URL:" = the stream is reachable (by whichever link is up first). The
+# window never picks or copies a link by itself: she chooses each time.
 URL=
-for _ in $(seq 60); do
-    URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$RUN/cloudflared.log" | head -1)
-    [ -n "$URL" ] && break
-    kill -0 $CF_PID 2>/dev/null || break
+for _ in $(seq 400); do
+    for name in cloudflare serveo; do
+        [ -s "$RUN/link.$name" ] && { URL=$(cat "$RUN/link.$name"); break 2; }
+    done
+    kill -0 $CF_PID 2>/dev/null || kill -0 $SV_PID 2>/dev/null || break
     sleep 1
 done
 if [ -z "$URL" ]; then
-    say "ERROR: cloudflare_failed $(tail -2 "$RUN/cloudflared.log" | tr '\n' ' ')"
+    say "ERROR: no_link $(tail -2 "$RUN/cloudflared.log" | tr '\n' ' ')"
     exit 1
 fi
-# The tunnel hostname needs a few seconds before it resolves everywhere.
-# Check through public DNS: asking too early makes resolvers cache "no such
-# name" for minutes, and viewers would get nothing.
-for _ in $(seq 45); do
-    curl -sf -m 8 --doh-url https://1.1.1.1/dns-query -o /dev/null "$URL/" && break
-    sleep 2
-done
-sleep 3
 say "URL: $URL/index.m3u8"
 if [ "$MODE" = screen ] && [ ! -s "$RUN/hls/index.m3u8" ]; then
     say "STATUS: link_ready_pick"
@@ -265,10 +353,10 @@ fi
 # Keep running until the window closes the connection; report crashes
 while true; do
     if ! kill -0 $FF_PID 2>/dev/null; then
-        [ "$MODE" = screen ] || say "ERROR: capture_stopped $(tail -2 "$RUN/capture.log" | tr '\n' ' ')"
-        exit 1
+        exit 1   # the encoder already said why
     fi
-    if ! kill -0 $CF_PID 2>/dev/null; then
+    if ! ls "$RUN"/link.* >/dev/null 2>&1 && ! kill -0 $CF_PID 2>/dev/null \
+            && ! kill -0 $SV_PID 2>/dev/null; then
         say "ERROR: tunnel_stopped"; exit 1
     fi
     read -r -t 5 line; rc=$?
@@ -276,5 +364,9 @@ while true; do
     # "AUDIO {json}" = the window changed which sound goes into the stream
     if [ $rc -eq 0 ] && [ "${line%% *}" = AUDIO ]; then
         printf '%s\n' "${line#AUDIO }" >"$RUN/audio.json.tmp" && mv "$RUN/audio.json.tmp" "$RUN/audio.json"
+    fi
+    # "SETTINGS {json}" = new picture/sound settings, applied without stopping
+    if [ $rc -eq 0 ] && [ "${line%% *}" = SETTINGS ]; then
+        python3 "$DIR/streamsettings.py" set "$RUN" "${line#SETTINGS }"
     fi
 done

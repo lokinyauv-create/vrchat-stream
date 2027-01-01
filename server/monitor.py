@@ -21,6 +21,8 @@ import sys
 import threading
 import time
 
+import streamsettings as ss
+
 RUN = sys.argv[1]
 SEG = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
 KEY = sys.argv[3] if len(sys.argv) > 3 else ""
@@ -29,6 +31,7 @@ out = open(os.path.join(RUN, "detail.log"), "a", encoding="utf-8")
 
 
 def say(text):
+    text = ss.redact(text, KEY)
     line = f"{time.strftime('%H:%M:%S')} {text}"
     out.write(line + "\n")
     out.flush()
@@ -164,7 +167,7 @@ class Topaz:
             return
         for line in lines[-20:]:
             if line.strip():
-                say(f"Topaz relay (ffmpeg): {line.strip()[:240]}")
+                say(f"Topaz relay (ffmpeg): {ss.redact(line.strip(), KEY)[:240]}")
 
     def stats(self):
         try:
@@ -217,7 +220,7 @@ class Topaz:
                     say(f"Topaz check ok ({took:.1f} s)")
                 self.serving = True
             else:
-                err = (r.stderr.strip().splitlines() or ["no answer"])[-1][:160]
+                err = ss.redact((r.stderr.strip().splitlines() or ["no answer"])[-1], KEY)[:160]
                 say(f"⚠ Topaz does NOT serve the stream to viewers: {err} (after {took:.1f} s)")
                 self.serving = False
         except (OSError, subprocess.SubprocessError):
